@@ -1,16 +1,56 @@
 """Support for Yale Access Bluetooth locks."""
 
+from collections.abc import Awaitable
 from typing import Any, override
 
-from yalexs_ble import ConnectionInfo, LockInfo, LockState, LockStatus
+from yalexs_ble import (
+    ConnectionInfo,
+    LockInfo,
+    LockState,
+    LockStatus,
+    OperationFailedError,
+    OperationIncompleteError,
+)
 
 from homeassistant.components.lock import LockEntity
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import YALEXSBLEConfigEntry
 from .entity import YALEXSBLEEntity
+from .const import DOMAIN
 from .models import YaleXSBLEData
+
+# Statuses the lock reports without saying where the bolt is.
+UNKNOWN_POSITION_STATUSES = frozenset(
+    {
+        LockStatus.UNKNOWN,
+        LockStatus.INTEGRATED_OTHER_SYSTEM,
+        LockStatus.MASTER_CODE_NOT_SET,
+        LockStatus.DEFAULT_MASTER_CODE_SET,
+        LockStatus.LOCK_NOT_HANDED,
+        LockStatus.SHABBAT_MODE,
+    }
+)
+
+
+async def _run_operation(name: str, operation: Awaitable[None]) -> None:
+    """Run a lock operation, raising a Home Assistant error when it fails."""
+    try:
+        await operation
+    except OperationFailedError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="operation_failed",
+            translation_placeholders={"operation": name, "error": str(err)},
+        ) from err
+    except OperationIncompleteError as err:
+        raise HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="operation_incomplete",
+            translation_placeholders={"operation": name},
+        ) from err
 
 
 async def async_setup_entry(
@@ -46,7 +86,7 @@ class YaleXSBLEBaseLock(YALEXSBLEEntity, LockEntity):
             self._attr_is_locking = True
         elif lock_state is LockStatus.UNLOCKING:
             self._attr_is_unlocking = True
-        elif lock_state is LockStatus.SECUREMODE:
+        elif lock_state in (LockStatus.SECUREMODE, LockStatus.INTERNAL_FORCED_LOCKED):
             self._attr_is_locked = True
         elif lock_state in (
             LockStatus.UNKNOWN_01,
@@ -54,14 +94,17 @@ class YaleXSBLEBaseLock(YALEXSBLEEntity, LockEntity):
             LockStatus.JAMMED,
         ):
             self._attr_is_jammed = True
-        elif lock_state is LockStatus.UNKNOWN:
+        elif lock_state is LockStatus.UNLATCHING:
+            self._attr_is_unlocking = True
+        elif lock_state in UNKNOWN_POSITION_STATUSES:
+            # Reported before 10.0.0 as UNKNOWN; must not read as unlocked.
             self._attr_is_locked = None
         super()._async_update_state(new_state, lock_info, connection_info)
 
     @override
     async def async_unlock(self, **kwargs: Any) -> None:
         """Unlock the lock."""
-        await self._device.unlock()
+        await _run_operation("unlock", self._device.unlock())
 
 
 class YaleXSBLELock(YaleXSBLEBaseLock, LockEntity):
@@ -72,7 +115,7 @@ class YaleXSBLELock(YaleXSBLEBaseLock, LockEntity):
     @override
     async def async_lock(self, **kwargs: Any) -> None:
         """Lock the lock."""
-        await self._device.lock()
+        await _run_operation("lock", self._device.lock())
 
 
 class YaleXSBLESecureModeLock(YaleXSBLEBaseLock):
@@ -90,4 +133,4 @@ class YaleXSBLESecureModeLock(YaleXSBLEBaseLock):
     @override
     async def async_lock(self, **kwargs: Any) -> None:
         """Lock the lock."""
-        await self._device.securemode()
+        await _run_operation("lock in secure mode", self._device.securemode())

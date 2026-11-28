@@ -55,6 +55,12 @@
   "exceptions": {
     "device_not_advertising": {
       "message": "{local_name} ({address}) is not advertising yet: {reason}"
+    },
+    "operation_failed": {
+      "message": "The lock refused to {operation}: {error}"
+    },
+    "operation_incomplete": {
+      "message": "The lock did not confirm the {operation} operation; check the lock before trying again"
     }
   },
   "options": {
