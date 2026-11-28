@@ -17,7 +17,7 @@ yalexs-ble 10.0.0 fixes the first two. The fork adds a door read right after the
 
 ## Changes against core 2026.11.2
 
-- `manifest.json`: requires the fork at commit `3d361c96ef99e0e1f420c307d8e8930d4aa3b244` and adds `version` for HACS.
+- `manifest.json`: requires the fork at commit `0ca8a981f2f2e1ddd5735e9235611e8d906d9cb7` and adds `version` for HACS.
 - `lock.py`:
   - The statuses 10.0.0 can report no longer fall through to *unlocked*. `INTERNAL_FORCED_LOCKED` is locked, `UNLATCHING`
     is unlocking, and `INTEGRATED_OTHER_SYSTEM`, `MASTER_CODE_NOT_SET`, `DEFAULT_MASTER_CODE_SET`, `LOCK_NOT_HANDED` and
@@ -25,6 +25,13 @@ yalexs-ble 10.0.0 fixes the first two. The fork adds a door read right after the
   - `OperationFailedError` and `OperationIncompleteError` from lock, unlock and secure-mode lock become translated Home
     Assistant errors.
 - `strings.json`/`translations/en.json`: the two error messages.
+- `manifest.json` names the `yalexs_ble` logger, so the integration's debug-logging switch also covers the library.
+
+## Linus L2 battery
+
+The fork reads the Nordic Linus L2 (`Yale Linus L2`) battery pack: GetStatus `0x03` returns the pack voltage, and the
+charge comes from a Li-ion cell curve for the 2 × 18650 pack (7.2 V nominal, 2950 mAh; 8.40 V full, 6.54 V empty).
+The existing `Battery` and `Battery voltage` sensors fill in. See [Yale-Libs/yalexs-ble#297](https://github.com/Yale-Libs/yalexs-ble/issues/297).
 
 The first commit is the unchanged core copy, so `git diff ef1994e` shows everything above.
 

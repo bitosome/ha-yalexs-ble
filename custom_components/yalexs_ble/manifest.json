@@ -25,8 +25,11 @@
   "integration_type": "device",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/bitosome/ha-yalexs-ble/issues",
-  "requirements": [
-    "yalexs-ble @ https://github.com/bitosome/yalexs-ble/archive/3d361c96ef99e0e1f420c307d8e8930d4aa3b244.zip"
+  "loggers": [
+    "yalexs_ble"
   ],
-  "version": "2026.11.2.2"
+  "requirements": [
+    "yalexs-ble @ https://github.com/bitosome/yalexs-ble/archive/0ca8a981f2f2e1ddd5735e9235611e8d906d9cb7.zip"
+  ],
+  "version": "2026.11.2.3"
 }
