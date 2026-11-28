@@ -67,6 +67,7 @@ SERVICE_PROBE = "probe"
 ATTR_STATUS_TYPES = "status_types"
 ATTR_GATT = "gatt"
 ATTR_TIMEOUT = "timeout"
+ATTR_LOG_RECORDS = "log_records"
 PROBE_SCHEMA = probatio.Schema(
     {
         probatio.Required(CONF_ADDRESS): str,
@@ -77,6 +78,9 @@ PROBE_SCHEMA = probatio.Schema(
         probatio.Optional(ATTR_TIMEOUT, default=3.0): probatio.All(
             probatio.Coerce(float), probatio.Range(min=0.5, max=4.5)
         ),
+        probatio.Optional(ATTR_LOG_RECORDS, default=0): probatio.All(
+            int, probatio.Range(min=0, max=200)
+        ),
     }
 )
 
@@ -85,7 +89,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the diagnostic probe service."""
 
     async def _async_probe(call: ServiceCall) -> ServiceResponse:
-        """Return raw GetStatus replies and the GATT table of one lock; reads only."""
+        """Return one lock's raw GetStatus replies, GATT table and log records."""
         address = call.data[CONF_ADDRESS].upper()
         for entry in hass.config_entries.async_entries(DOMAIN):
             if (
@@ -100,6 +104,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 call.data[ATTR_STATUS_TYPES],
                 gatt=call.data[ATTR_GATT],
                 timeout=call.data[ATTR_TIMEOUT],
+                log_records=call.data[ATTR_LOG_RECORDS],
             )
         except (YaleXSBLEError, TimeoutError, BleakError) as err:
             raise HomeAssistantError(f"Probe failed: {err!r}") from err

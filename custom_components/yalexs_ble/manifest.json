@@ -31,5 +31,5 @@
     "async-interrupt>=1.1.1",
     "cryptography>=50.0.2"
   ],
-  "version": "2026.11.2.5"
+  "version": "2026.11.2.6"
 }

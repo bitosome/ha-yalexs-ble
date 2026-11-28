@@ -783,8 +783,12 @@ class PushLock:
         *,
         gatt: bool = False,
         timeout: float = 3.0,
+        log_records: int = 0,
     ) -> dict[str, Any]:
-        """Diagnostic: raw GetStatus replies and the GATT table. Reads only."""
+        """Diagnostic: raw GetStatus replies, the GATT table and activity log records.
+
+        Reads only, but each activity log record read is removed from the lock.
+        """
         result: dict[str, Any] = {"status": {}}
         async with self._operation_lock:
             lock = await self._ensure_connected()
@@ -797,6 +801,21 @@ class PushLock:
                 result["status"][f"{status_type:#04x}"] = await lock.probe_status(
                     status_type, timeout
                 )
+            if log_records:
+                self._cancel_disconnect_timer()
+                result["log"] = records = []
+                for _ in range(log_records):
+                    reply = await lock.get_log()
+                    records.append(
+                        {
+                            "raw": reply.hex(),
+                            "record": repr(parse_log_event_packet(reply, self.brand)),
+                        }
+                    )
+                    if reply[0x04] == LOG_TYPE_GET_LOG_ERROR:
+                        break
+                # The unread count the update cycle holds is now stale.
+                self._backlog_remaining = None
             self._last_operation_complete_time = time.monotonic()
             self._reset_disconnect_timer()
         return result

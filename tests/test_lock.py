@@ -160,4 +160,6 @@ async def test_probe_service_returns_the_locks_raw_replies(hass) -> None:
     )
 
     assert result == {"status": {"0x03": "bb02"}}
-    data.lock.probe.assert_awaited_once_with([3], gatt=False, timeout=3.0)
+    data.lock.probe.assert_awaited_once_with(
+        [3], gatt=False, timeout=3.0, log_records=0
+    )

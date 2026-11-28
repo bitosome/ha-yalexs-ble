@@ -45,7 +45,7 @@ Not read yet. Probed on two Nordic Linus L2 locks (firmware 3.2.7) on 2026-11-28
   both locks), `0x32` (5 while locked) and `0x03`.
 - `0x03` (Yale-Libs/yalexs-ble#297) is not the pack voltage: it read about 14180 on one lock and 624 on the other, both
   near full, and moves a few counts either way between reads.
-- Untried: the activity log's `BatteryInfo` record (millivolts, state of charge). Reading the log removes the records.
+- The probe can read activity log records (`log_records`); each record read is removed from the lock.
 ## Install
 
 1. HACS → Custom repositories → add this repository as an Integration.

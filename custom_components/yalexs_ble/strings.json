@@ -76,7 +76,7 @@
   "services": {
     "probe": {
       "name": "Probe lock",
-      "description": "Diagnostic. Returns the lock's raw replies to GetStatus queries and its GATT table. It only reads; it never moves the lock.",
+      "description": "Diagnostic. Returns the lock's raw replies to GetStatus queries, its GATT table and activity log records. It never moves the lock.",
       "fields": {
         "address": {
           "name": "Address",
@@ -93,6 +93,10 @@
         "timeout": {
           "name": "Timeout",
           "description": "Seconds to wait for each reply."
+        },
+        "log_records": {
+          "name": "Log records",
+          "description": "Activity log records to read. Each record read is removed from the lock, so the Yale app no longer receives it."
         }
       }
     }
