@@ -1,7 +1,7 @@
 # Yale Access Bluetooth on yalexs-ble 10
 
 Home Assistant's built-in `yalexs_ble` integration from core **2026.11.2**, moved onto
-[bitosome/yalexs-ble](https://github.com/bitosome/yalexs-ble) (upstream 10.0.0 plus one fix). Core 2026.11.2 still
+[bitosome/yalexs-ble](https://github.com/bitosome/yalexs-ble) (upstream 10.0.0 plus a door fix, battery from the activity log and a probe). Core 2026.11.2 still
 ships yalexs-ble 4.1.2. It keeps the `yalexs_ble` domain, so existing Yale Access Bluetooth entries, entity IDs and
 HomeKit exposure carry over. Uninstalling it brings the built-in integration back.
 
@@ -37,15 +37,17 @@ yalexs-ble 10.0.0 fixes the first two. The fork adds a door read right after the
 
 ## Linus L2 battery
 
-Not read yet. Probed on two Nordic Linus L2 locks (firmware 3.2.7) on 2026-11-28:
+The Nordic Linus L2 (`Yale Linus L2`, 2 × 18650 Li-ion pack, 7.2 V nominal) answers no battery query, but writes a
+`BatteryInfo` record to its activity log about every three hours: pack voltage, temperature and the state of charge
+from its own fuel gauge. For locks the library marks as not answering the battery query, the integration registers a
+log consumer and asks for a read every six hours, besides the reads that follow each lock or door change. The fork
+shows the newest record on the existing `Battery` and `Battery voltage` sensors.
 
-- No GATT Battery Service; only Generic Access, Device Information and Yale's `fe24` service.
-- GetStatus `0x0F` (battery on AA locks) is not answered. Types `0x00`-`0x7F` otherwise answer zeros, except: `0x02`,
-  `0x2E`, `0x2F` (lock and door), `0x09` (unread log records), `0x0A` (clock), `0x29` and `0x2A` (the same constants on
-  both locks), `0x32` (5 while locked) and `0x03`.
-- `0x03` (Yale-Libs/yalexs-ble#297) is not the pack voltage: it read about 14180 on one lock and 624 on the other, both
-  near full, and moves a few counts either way between reads.
-- The probe can read activity log records (`log_records`); each record read is removed from the lock.
+Reading the log removes the records from the lock, so the Yale app no longer receives the lock's history.
+
+What was ruled out on two locks with firmware 3.2.7: there is no GATT Battery Service; GetStatus `0x0F` is not answered;
+`0x03` (Yale-Libs/yalexs-ble#297) is not a voltage; no other status type from `0x00` to `0x7F` carries a battery value.
+
 ## Install
 
 1. HACS → Custom repositories → add this repository as an Integration.
@@ -56,7 +58,7 @@ Not read yet. Probed on two Nordic Linus L2 locks (firmware 3.2.7) on 2026-11-28
 `tests/test_lock.py` covers the status mapping and the error handling. Run it next to core's
 `tests/components/yalexs_ble` (tag 2026.11.2), in a venv with `pytest-homeassistant==2026.11.2`, with this
 `custom_components/yalexs_ble` copied over `homeassistant/components/yalexs_ble` and core's test imports of `yalexs_ble` pointed at
-`homeassistant.components.yalexs_ble.yalexs_ble`. Result on 2026-11-28: 54 passed (core's 28 and these 26), with the stock
+`homeassistant.components.yalexs_ble.yalexs_ble`. Result on 2026-11-28: 55 passed (core's 28 and these 27), with the stock
 yalexs-ble 4.1.2 installed beside it. Against the stock `lock.py`, 12 of the lock tests fail.
 
 ## License

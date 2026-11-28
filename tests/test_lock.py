@@ -163,3 +163,23 @@ async def test_probe_service_returns_the_locks_raw_replies(hass) -> None:
     data.lock.probe.assert_awaited_once_with(
         [3], gatt=False, timeout=3.0, log_records=0
     )
+
+
+async def test_battery_is_read_from_the_log_every_six_hours(hass) -> None:
+    """A lock that only logs its battery gets a log consumer and a periodic read."""
+    from datetime import timedelta
+
+    from homeassistant.components.yalexs_ble import _async_read_battery_from_log
+    from homeassistant.util import dt as dt_util
+
+    from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
+
+    entry = MockConfigEntry(domain="yalexs_ble")
+    push_lock = MagicMock()
+    _async_read_battery_from_log(hass, entry, push_lock)
+
+    push_lock.register_log_record_callback.assert_called_once()
+    push_lock.request_activity_drain.assert_not_called()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(hours=6, seconds=1))
+    await hass.async_block_till_done()
+    push_lock.request_activity_drain.assert_called_once()

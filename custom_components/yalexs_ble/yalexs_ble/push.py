@@ -21,7 +21,7 @@ from bleak_retry_connector import (
 )
 from lru import LRU  # pylint: disable=no-name-in-module
 
-from .activity_log import LogRecord, parse_log_event_packet
+from .activity_log import BatteryInfo, LogRecord, parse_log_event_packet
 from .const import (
     APPLE_MFR_ID,
     HAP_ENCRYPTED_FIRST_BYTE,
@@ -496,6 +496,7 @@ class PushLock:
         self._backlog_remaining: int | None = None
         self._activity_drain_pending = False
         self._door_read_pending = False
+        self._logged_battery: BatteryInfo | None = None
         self._activity_drain_failures = self._activity_overruns = 0
         self._earliest_activity_drain_time = NEVER_TIME
         self._update_task: asyncio.Task[None] | None = None
@@ -1915,6 +1916,34 @@ class PushLock:
         """
         # Consumed before the await so a change during the drain is kept.
         self._activity_drain_pending = False
+        try:
+            await self._drain_activity_records(lock)
+        finally:
+            self._apply_logged_battery()
+
+    def _apply_logged_battery(self) -> None:
+        """Show the newest battery record a drain read, if it read one."""
+        record, self._logged_battery = self._logged_battery, None
+        if record is None or record.battery_level_millivolt <= 3000:
+            return
+        self._update_any_state(
+            [
+                BatteryState(
+                    record.battery_level_millivolt / 1000, record.state_of_charge
+                )
+            ]
+        )
+
+    def request_activity_drain(self) -> None:
+        """Ask for the activity log to be read soon, for records no motion announces."""
+        if not self._activity_callbacks or not self._running:
+            return
+        self._activity_drain_pending = True
+        if not self._update_in_flight():
+            self._schedule_future_update_with_debounce(MANUAL_UPDATE_COALESCE_SECONDS)
+
+    async def _drain_activity_records(self, lock: Lock) -> None:
+        """Read the records of one drain; see _drain_activity."""
         records = 0
         try:
             if self._backlog_remaining is None:
@@ -1935,6 +1964,9 @@ class PushLock:
                         if self._backlog_remaining:
                             self._backlog_remaining -= 1
                     record = parse_log_event_packet(reply, self.brand)
+                    if isinstance(record, BatteryInfo):
+                        # Oldest first, so the last one read is the newest.
+                        self._logged_battery = record
                     for callback in tuple(self._activity_callbacks):
                         if callback not in self._activity_callbacks:
                             continue

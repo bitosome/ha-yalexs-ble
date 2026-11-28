@@ -1,10 +1,13 @@
 """The Yale Access Bluetooth integration."""
 
+from datetime import datetime, timedelta
+
 from .yalexs_ble import (
     AuthError,
     ConnectionInfo,
     LockInfo,
     LockState,
+    LogRecord,
     PushLock,
     YaleXSBLEError,
     close_stale_connections_by_address,
@@ -36,6 +39,7 @@ from homeassistant.exceptions import (
     ServiceValidationError,
 )
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.typing import ConfigType
 
@@ -62,6 +66,9 @@ PLATFORMS: list[Platform] = [
 
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+# A lock logs a battery record about every three hours.
+BATTERY_LOG_READ_INTERVAL = timedelta(hours=6)
 
 SERVICE_PROBE = "probe"
 ATTR_STATUS_TYPES = "status_types"
@@ -118,6 +125,30 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         supports_response=SupportsResponse.ONLY,
     )
     return True
+
+
+@callback
+def _async_read_battery_from_log(
+    hass: HomeAssistant, entry: YALEXSBLEConfigEntry, push_lock: PushLock
+) -> None:
+    """Read the battery of a lock that answers no battery query but logs it.
+
+    The library takes it from the BatteryInfo records of the activity log,
+    which it only reads for a registered consumer. Reading empties the log.
+    """
+
+    async def _async_log_record(record: LogRecord, backlog: bool) -> None:
+        """Consume a record; the library applies the battery ones."""
+
+    entry.async_on_unload(push_lock.register_log_record_callback(_async_log_record))
+
+    @callback
+    def _async_request_read(now: datetime) -> None:
+        push_lock.request_activity_drain()
+
+    entry.async_on_unload(
+        async_track_time_interval(hass, _async_request_read, BATTERY_LOG_READ_INTERVAL)
+    )
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: YALEXSBLEConfigEntry) -> None:
@@ -215,6 +246,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: YALEXSBLEConfigEntry) ->
             raise
 
     entry.runtime_data = YaleXSBLEData(entry.title, push_lock, always_connected)
+
+    if (lock_info := push_lock.lock_info) and not lock_info.battery_reporting:
+        _async_read_battery_from_log(hass, entry, push_lock)
 
     @callback
     def _async_device_unavailable(
