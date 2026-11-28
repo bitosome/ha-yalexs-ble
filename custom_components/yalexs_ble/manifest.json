@@ -29,7 +29,7 @@
     "yalexs_ble"
   ],
   "requirements": [
-    "yalexs-ble @ https://github.com/bitosome/yalexs-ble/archive/0ca8a981f2f2e1ddd5735e9235611e8d906d9cb7.zip"
+    "yalexs-ble @ https://github.com/bitosome/yalexs-ble/archive/f5f3ff87e0aa7022a39b669e82be735ab809df25.zip"
   ],
-  "version": "2026.11.2.3"
+  "version": "2026.11.2.4"
 }
