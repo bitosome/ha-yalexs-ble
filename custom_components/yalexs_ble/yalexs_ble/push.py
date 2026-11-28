@@ -127,6 +127,14 @@ SLOW_MAX_INTERVAL = 24  # 30ms
 SLOW_LATENCY = 16  # up to 16 skipped connection events (510ms)
 SLOW_TIMEOUT = 600  # 6000ms (spec minimum here is (1 + 16) * 30ms * 2 = 1020ms)
 
+# A link lost this soon after the slow parameters were requested is taken as
+# caused by them: some locks (seen on the Yale Linus L2 through an ESP32 proxy)
+# drop the link one supervision timeout after the request, every time.
+SLOW_PARAMS_DROP_WINDOW = SLOW_TIMEOUT / 100 + 4.0
+# Drops inside that window, in a row, before the slow parameters are no longer
+# requested for this lock.
+SLOW_PARAMS_DROP_LIMIT = 2
+
 # How long to wait to query the lock after an operation to make sure its not jammed
 POST_OPERATION_SYNC_TIME = 10.00
 
@@ -528,6 +536,9 @@ class PushLock:
         self._reconnect_backoff = 0.0
         self._always_connected = always_connected
         self._slow_params_set = False
+        self._slow_params_request_time = NEVER_TIME
+        self._slow_params_drops = 0
+        self._slow_params_disabled = False
         # Earliest next battery poll attempt (cooldown)
         self._earliest_battery_attempt_time = NEVER_TIME
         # Scheduled battery refresh time (in always_connected mode)
@@ -717,6 +728,7 @@ class PushLock:
     def _disconnected_callback(self) -> None:
         """Handle a disconnect from the lock."""
         _LOGGER.debug("%s: Disconnected from lock callback", self.name)
+        self._note_drop_after_slow_params()
         if self._update_in_flight():
             # The running update re-arms the reconnect when it ends.
             return
@@ -724,6 +736,25 @@ class PushLock:
 
     def _update_in_flight(self) -> bool:
         return self._update_task is not None and not self._update_task.done()
+
+    def _note_drop_after_slow_params(self) -> None:
+        """Stop requesting slow parameters once they keep costing the link."""
+        if self._slow_params_disabled or not self._slow_params_set:
+            return
+        since_request = time.monotonic() - self._slow_params_request_time
+        if since_request > SLOW_PARAMS_DROP_WINDOW:
+            self._slow_params_drops = 0
+            return
+        self._slow_params_drops += 1
+        if self._slow_params_drops >= SLOW_PARAMS_DROP_LIMIT:
+            self._slow_params_disabled = True
+            _LOGGER.info(
+                "%s: Link dropped %s times within %.0fs of the slow connection "
+                "parameters; no longer requesting them",
+                self.name,
+                self._slow_params_drops,
+                SLOW_PARAMS_DROP_WINDOW,
+            )
 
     def _schedule_reconnect(self) -> None:
         """Reconnect an always-connected lock, paced by the backoff."""
@@ -2028,7 +2059,7 @@ class PushLock:
 
     async def _set_slow_connection_params(self, lock: Lock) -> None:
         """Set slow BLE connection parameters to conserve battery."""
-        if self._slow_params_set:
+        if self._slow_params_set or self._slow_params_disabled:
             return
         client = lock.client
         if client is None:
@@ -2043,6 +2074,7 @@ class PushLock:
             )
         else:
             self._slow_params_set = True
+            self._slow_params_request_time = time.monotonic()
             _LOGGER.debug("%s: Requested slow connection parameters", self.name)
 
     def _callback_state(self, lock_state: LockState) -> None:
