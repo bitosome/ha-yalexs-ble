@@ -72,5 +72,29 @@
         "description": "If the lock does not support push updates via advertisements or you want lock operation to be more responsive, you can enable always connected mode. Always connected will cause the lock to stay connected to Home Assistant via Bluetooth, which will use more battery."
       }
     }
+  },
+  "services": {
+    "probe": {
+      "name": "Probe lock",
+      "description": "Diagnostic. Returns the lock's raw replies to GetStatus queries and its GATT table. It only reads; it never moves the lock.",
+      "fields": {
+        "address": {
+          "name": "Address",
+          "description": "Bluetooth address of a configured lock."
+        },
+        "status_types": {
+          "name": "Status types",
+          "description": "GetStatus type numbers (0-255) to query."
+        },
+        "gatt": {
+          "name": "GATT table",
+          "description": "Also list every GATT characteristic and read the readable ones."
+        },
+        "timeout": {
+          "name": "Timeout",
+          "description": "Seconds to wait for each reply."
+        }
+      }
+    }
   }
 }

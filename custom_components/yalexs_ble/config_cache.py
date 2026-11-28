@@ -1,6 +1,6 @@
 """The Yale Access Bluetooth integration."""
 
-from yalexs_ble import ValidatedLockConfig
+from .yalexs_ble import ValidatedLockConfig
 
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.util.hass_dict import HassKey

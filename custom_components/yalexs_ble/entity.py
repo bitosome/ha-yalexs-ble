@@ -2,7 +2,7 @@
 
 from typing import override
 
-from yalexs_ble import ConnectionInfo, LockInfo, LockState
+from .yalexs_ble import ConnectionInfo, LockInfo, LockState
 
 from homeassistant.components import bluetooth
 from homeassistant.core import callback

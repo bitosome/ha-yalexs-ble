@@ -1,0 +1,1087 @@
+from __future__ import annotations
+
+import asyncio
+import bisect
+import logging
+import os
+from collections.abc import AsyncGenerator, Callable, Iterable
+from typing import Any, TypeVar, cast
+
+from bleak import BleakError
+from bleak_retry_connector import (
+    MAX_CONNECT_ATTEMPTS,
+    BleakClientWithServiceCache,
+    BLEDevice,
+    establish_connection,
+)
+
+from . import util
+from .const import (
+    FIRMWARE_REVISION_CHARACTERISTIC,
+    LOG_TYPE_GET_LOG_ERROR,
+    MECHANICAL_OPERATION_ERRORS,
+    MODEL_NUMBER_CHARACTERISTIC,
+    SERIAL_NUMBER_CHARACTERISTIC,
+    VALUE_TO_DOOR_STATUS,
+    VALUE_TO_LOCK_STATUS,
+    VALUE_TO_OPERATION_ERROR,
+    AutoLockMode,
+    AutoLockState,
+    BatteryState,
+    Commands,
+    DoorStatus,
+    LockInfo,
+    LockStateValue,
+    LockStatus,
+    OperationError,
+    SettingType,
+    StatusType,
+)
+from .secure_session import SecureSession
+from .session import (
+    OPERATION_RESPONSE_TIMEOUT,
+    AuthError,
+    DisconnectedError,
+    KeycodeError,
+    OperationFailedError,
+    OperationProgress,
+    ResponseError,
+    Session,
+    YaleXSBLEError,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+LOCK_INFO_TIMEOUT = 3
+LOCK_INFO_ATTEMPTS = 2
+
+# Upper bound on the records read in one drain of the activity log
+MAX_ACTIVITY_RECORDS = 32
+
+# Operation byte that makes an Unlock command an unlatch (retract the latch).
+UNLATCH_OPERATION_BYTE = 0x0A
+
+# Operation byte (byte[4]) that makes a Lock command securemode.
+SECUREMODE_OPERATION_BYTE = 0x04
+
+AA_BATTERY_VOLTAGE_TO_PERCENTAGE = (
+    (1.55, 100),
+    (1.549, 97),
+    (1.548, 95),
+    (1.547, 94),  # confirmed
+    (1.49075, 93),  # confirmed
+    (1.49, 90),
+    (1.471, 85),  # confirmed
+    (1.46, 80),
+    (1.45, 75),
+    (1.40, 70),
+    (1.39, 65),
+    (1.38, 60),
+    (1.37, 55),
+    (1.36, 50),
+    (1.35, 45),
+    (1.34, 40),
+    (1.33, 35),
+    (1.32, 30),
+    (1.31, 28),
+    (1.30, 27),
+    (1.29, 25),
+    (1.28, 20),
+    (1.27, 15),
+    (1.26, 10),
+    (1.25, 5),
+    (1.24, 0),
+)
+AA_BATTERY_VOLTAGE_LIST = [
+    voltage for voltage, _ in sorted(AA_BATTERY_VOLTAGE_TO_PERCENTAGE)
+]
+AA_BATTERY_VOLTAGE_MAP = dict(AA_BATTERY_VOLTAGE_TO_PERCENTAGE)
+WrapFuncType = TypeVar("WrapFuncType", bound=Callable[..., Any])
+
+
+def raise_if_not_connected(func: WrapFuncType) -> WrapFuncType:
+    """Define a wrapper to raise if we are not connected to the lock."""
+
+    async def _async_wrap_connected_operation(
+        self: Lock, *args: Any, **kwargs: Any
+    ) -> None:
+        """Wrap a function to make sure the lock is connected."""
+        if not self.is_connected:
+            raise DisconnectedError("Lock is not connected")
+        return await func(self, *args, **kwargs)
+
+    return cast(WrapFuncType, _async_wrap_connected_operation)
+
+
+def convert_voltage_to_percentage(voltage: float) -> int:
+    """Convert voltage to percentage."""
+    pos = bisect.bisect_left(AA_BATTERY_VOLTAGE_LIST, voltage)
+    if pos != 0:
+        pos -= 1
+    return AA_BATTERY_VOLTAGE_MAP[AA_BATTERY_VOLTAGE_LIST[pos]]
+
+
+def _settings_response_matcher(
+    command_value: int, setting_value: int
+) -> Callable[[bytes], bool]:
+    """Match the 0xBB settings frame answering one command/setting pair.
+
+    A settings command (READSETTING/WRITESETTING) is answered by two frames:
+    an 0xAA acknowledgment echoing the request, then the 0xBB frame carrying
+    the stored value. The acknowledgment's value field is zero, so completing
+    the solicited wait on it misreads every setting; the wait must hold out
+    for the 0xBB frame that echoes the command opcode and the setting id.
+    """
+
+    def matches(data: bytes) -> bool:
+        return (
+            len(data) >= 0x0C
+            and data[0x00] == 0xBB
+            and data[0x01] == command_value
+            and data[0x04] == setting_value
+        )
+
+    return matches
+
+
+def _poll_response_matcher(
+    opcode: int, subtype: int | None = None
+) -> Callable[[bytes], bool]:
+    """Match the 0xBB frame answering one status poll.
+
+    An answer carries the polled opcode in byte[1] and declares its own status
+    type in byte[4], which the poll compares against the one it asked for.
+
+    The plain wait accepts the first valid frame, so an unsolicited push
+    arriving mid-wait was taken as the poll answer and read at the offsets the
+    poll expected: a door-status push answering a battery poll had its door
+    byte read as a voltage, which is the recurring near-zero battery reading
+    seen in the field. Typing every status-poll wait keeps a foreign frame on
+    the state callback path where it belongs, and the response timeout is the
+    backstop for a poll the lock never answers. GETLOG declares a record
+    type in byte[4] rather than a status type, so it matches on the opcode
+    alone; an acknowledgment carries back the request's own byte[4], which is
+    zero for that command and reads as a lock operation record, so requiring
+    the 0xBB frame keeps an acknowledgment from being returned as a record.
+    auto_lock_status is a poll too, but it completes on its acknowledgment by
+    design (see its docstring), so it is not typed here.
+    """
+
+    def matches(data: bytes) -> bool:
+        return (
+            # The session gates every payload to a full frame ahead of decrypt,
+            # so this length check is unreachable through it. It is the
+            # matcher's own floor, for a caller with no session behind it, and
+            # it covers the highest byte the match reads, the subtype at 0x04.
+            # _settings_response_matcher above carries a floor of its own.
+            len(data) > 0x04
+            and data[0x00] == 0xBB
+            and data[0x01] == opcode
+            and (subtype is None or data[0x04] == subtype)
+        )
+
+    return matches
+
+
+# Opcodes whose frames carry no lock state; their results go to the waiting command.
+NO_STATE_OPCODES = frozenset(
+    {
+        Commands.KEYCODE_SET.value,
+        Commands.KEYCODE_CLEAR.value,
+        Commands.KEYCODE_ACCESS.value,
+        Commands.KEYCODE_COMMIT.value,
+        Commands.KEYCODE_GET.value,
+        Commands.GETLOG.value,
+    }
+)
+KEYCODE_ACCESS_ALWAYS = 0x80
+KEYCODE_CREDENTIAL_PIN = 0x00
+KEYCODE_MAX_SLOT = 0xFFFF
+# Result code of a 0xBB op-response or keycode result.
+RESULT_BYTE = 0x0F
+
+
+def _keycode_response_matcher(
+    opcode: int, slot: int | None = None
+) -> Callable[[bytes], bool]:
+    """Match the 0xBB result of a keycode command; a read also needs its slot echoed."""
+    matches_result = _operation_response_matcher(opcode)
+    if slot is None:
+        return matches_result
+
+    def matches(data: bytes) -> bool:
+        return matches_result(data) and util._bytes_to_int(data[0x04:0x06]) == slot
+
+    return matches
+
+
+def validate_keycode_slot(slot: int) -> None:
+    """Raise ValueError for a keypad slot outside the lock's range."""
+    if not 1 <= slot <= KEYCODE_MAX_SLOT:
+        raise ValueError(f"Keycode slot out of range (1-{KEYCODE_MAX_SLOT}): {slot}")
+
+
+def _ack_matcher(opcode: int, operation_byte: int) -> Callable[[bytes], bool]:
+    """Match the acknowledgment (0xAA + opcode + operation byte) of a command.
+
+    The operation byte tells a securemode acknowledgment from a plain lock's.
+    """
+
+    def _matches(data: bytes) -> bool:
+        return (
+            len(data) > 0x04
+            and data[0x00] == 0xAA
+            and data[0x01] == opcode
+            and data[0x04] == operation_byte
+        )
+
+    return _matches
+
+
+def _operation_response_matcher(opcode: int) -> Callable[[bytes], bool]:
+    """Match the 0xBB result frame for opcode; the floor admits the result byte.
+
+    The operation byte is not matched: a securemode command carries 0x04 there
+    and its op-response carries 0x00.
+    """
+
+    def _matches(data: bytes) -> bool:
+        return len(data) > RESULT_BYTE and data[0x00] == 0xBB and data[0x01] == opcode
+
+    return _matches
+
+
+class ActivityLogOverrunError(ResponseError):
+    """The activity log did not end within the read cap."""
+
+
+_GETLOG_MATCHER = _poll_response_matcher(Commands.GETLOG.value)
+
+
+class Lock:
+    def __init__(
+        self,
+        ble_device_callback: Callable[[], BLEDevice],
+        keyString: str,
+        keyIndex: int,
+        name: str,
+        state_callback: Callable[[Iterable[LockStateValue]], None],
+        info: LockInfo | None = None,
+        disconnect_callback: Callable[[], None] | None = None,
+        op_response_callback: Callable[[], None] | None = None,
+    ) -> None:
+        self.ble_device_callback = ble_device_callback
+        self.key = bytes.fromhex(keyString)
+        self.key_index = keyIndex
+        self.name = name
+        self.session: Session | None = None
+        self.secure_session: SecureSession | None = None
+        self.is_secure = False
+        self._lock = asyncio.Lock()
+        self._lock_info = info
+        self.client: BleakClientWithServiceCache | None = None
+        self._state_callback = state_callback
+        # Called on every LOCK/UNLOCK op-response, ours or not.
+        self._op_response_callback = op_response_callback
+        self._disconnected = False
+        self._disconnect_callback = disconnect_callback
+        self._disconnected_futures: set[asyncio.Future[None]] = set()
+
+    def set_name(self, name: str) -> None:
+        self.name = name
+
+    def disconnected(self, *args: Any, **kwargs: Any) -> None:
+        _LOGGER.debug("%s: Disconnected from lock callback", self.name)
+        self._disconnected = True
+        for future in self._disconnected_futures:
+            if not future.done():
+                future.set_result(None)
+        self._disconnected_futures.clear()
+        if self._disconnect_callback:
+            self._disconnect_callback()
+
+    async def connect(self, max_attempts: int = MAX_CONNECT_ATTEMPTS) -> None:
+        """Connect to the lock."""
+        _LOGGER.debug(
+            "%s: Connecting to the lock",
+            self.name,
+        )
+        try:
+            self.client = await establish_connection(
+                BleakClientWithServiceCache,
+                self.ble_device_callback(),
+                self.name,
+                self.disconnected,
+                use_services_cache=True,
+                ble_device_callback=self.ble_device_callback,
+                max_attempts=max_attempts,
+            )
+        except (TimeoutError, BleakError) as err:
+            _LOGGER.error("%s: Failed to connect to the lock: %s", self.name, err)
+            raise
+        _LOGGER.debug("%s: Connected", self.name)
+
+        self.session = Session(
+            self.client,
+            self.name,
+            self._lock,
+            self._disconnected_futures,
+            self._internal_state_callback,
+        )
+        self.secure_session = SecureSession(
+            self.client,
+            self.name,
+            self._lock,
+            self._disconnected_futures,
+            self.key_index,
+        )
+        session = self.session
+        secure_session = self.secure_session
+        _char_map = {
+            session._read_characteristic: session.read_characteristic,
+            session._write_characteristic: session.write_characteristic,
+            secure_session._read_characteristic: secure_session.read_characteristic,
+            secure_session._write_characteristic: secure_session.write_characteristic,
+        }
+        for char_uuid, char in _char_map.items():
+            if not char:
+                await self._handle_missing_characteristic(char_uuid)
+
+        # Order matters here, we must start notify for the secure session before
+        # the non-secure session
+        await self.secure_session.start_notify()
+        try:
+            await self._setup_session()
+        except BleakError as err:
+            error_desc = str(err).lower()
+            if "invalid handle" in error_desc:
+                await self._handle_missing_characteristic(error_desc)
+            raise
+        await self.session.start_notify()
+
+    async def _handle_missing_characteristic(self, char_uuid: str) -> None:
+        """Handle missing characteristic."""
+        self.secure_session = None
+        self.session = None
+        client = cast(BleakClientWithServiceCache, self.client)
+        _LOGGER.warning(
+            "%s: Missing characteristic %s; Clearing cache", self.name, char_uuid
+        )
+        await client.clear_cache()
+        raise BleakError(f"Missing characteristic {char_uuid}")
+
+    def _parse_state(self, state: bytes) -> Iterable[LockStateValue] | None:
+        if state[0] in (0xAA, 0xBB) and state[1] in NO_STATE_OPCODES:
+            return ()  # Answered to the waiting command; carries no state
+        if state[0] == 0xBB:
+            # Op-response for LOCK/UNLOCK (0xBB + 0x0A/0x0B), emitted when the
+            # motor stops. The operation result is byte[15]: 0x00 = success,
+            # any non-zero = failure (0x1E-0x23 = MECH_* motor stall / jam).
+            if (
+                state[1] in (Commands.LOCK.value, Commands.UNLOCK.value)
+                and len(state) > RESULT_BYTE
+            ):
+                result = state[RESULT_BYTE]
+                if self._op_response_callback is not None:
+                    self._op_response_callback()
+                if result != OperationError.COMM_SUCCESS:
+                    solicited = self.session is not None and (
+                        self.session.awaits_op_response(state)
+                    )
+                    if solicited and result in MECHANICAL_OPERATION_ERRORS:
+                        # The caller learns of this failure from
+                        # OperationFailedError; debug is enough here.
+                        level = logging.DEBUG
+                    else:
+                        level = logging.WARNING
+                    error = VALUE_TO_OPERATION_ERROR.get(result)
+                    _LOGGER.log(
+                        level,
+                        "%s: Operation failed with result 0x%02X (%s)",
+                        self.name,
+                        result,
+                        error.name if error else "unknown",
+                    )
+                    # Every failure needs a person at the lock, so all
+                    # display as JAMMED.
+                    return [LockStatus.JAMMED]
+                return ()  # success: recognized, no state update
+            if state[1] == Commands.GETSTATUS.value:
+                if state[4] == StatusType.LOCK_ONLY.value:
+                    return [self._parse_lock_status(state[0x08])]
+                if state[4] == StatusType.DOOR_ONLY.value:
+                    return [self._parse_door_status(state[0x08])]
+                if state[4] == StatusType.DOOR_AND_LOCK.value:
+                    return self._parse_lock_and_door_state(state)
+                if state[4] == StatusType.BATTERY.value:
+                    return [self._parse_battery_state(state)]
+                if state[4] == StatusType.LOCK_EVENTS_UNREAD.value:
+                    # Answered through unread_event_count(); no state to publish.
+                    return ()
+            elif (
+                state[1] == Commands.WRITESETTING.value
+                or state[1] == Commands.READSETTING.value
+            ):
+                if state[4] == SettingType.AUTOLOCK.value:
+                    return [self._parse_auto_lock_state(state)]
+        elif state[0] == 0xAA:
+            if state[1] in (Commands.UNLOCK.value, Commands.LOCK.value):
+                return ()  # Operation ack; state arrives in the 0xBB op-response
+            if state[1] in (
+                Commands.READSETTING.value,
+                Commands.WRITESETTING.value,
+            ):
+                # ACK for a settings command (for example auto-lock, setting
+                # 0x28). It carries no state -- the value arrives in the 0xBB
+                # settings response -- so
+                # recognize and ignore it rather than logging "Unknown state".
+                # Kept specific to the settings opcodes so a new ACK type on
+                # another model still surfaces as an unknown frame.
+                return ()
+        return None
+
+    def _internal_state_callback(self, state: bytes) -> None:
+        """Handle state change."""
+        _LOGGER.debug("%s: State changed: %s", self.name, state.hex())
+        parsed_state = self._parse_state(state)
+        if parsed_state is None:
+            # Unrecognized frame - surface it for diagnosis.
+            _LOGGER.info("%s: Unknown state: %s", self.name, state.hex())
+        elif parsed_state:
+            # Non-empty iterable - emit the state(s) to the consumer.
+            self._state_callback(parsed_state)
+        # else: empty () - a recognized frame that carries no state update; ignore.
+
+    async def _setup_session(self) -> None:
+        """Setup the session."""
+        assert self.session is not None  # nosec
+        assert self.secure_session is not None  # nosec
+        _LOGGER.debug("%s: Setting up the session", self.name)
+        self.secure_session.set_key(self.key)
+        handshake_keys = os.urandom(16)
+
+        # Send SEC_LOCK_TO_MOBILE_KEY_EXCHANGE
+        cmd = self.secure_session.build_command(0x01)
+        util._copy(cmd, handshake_keys[0x00:0x08], destLocation=0x04)
+        response = await self.secure_session.execute(
+            cmd, "SEC_LOCK_TO_MOBILE_KEY_EXCHANGE"
+        )
+        if response[0x00] != 0x02:
+            raise AuthError(
+                "Authentication error: key or slot (key index) is incorrect: "
+                "unexpected response to SEC_LOCK_TO_MOBILE_KEY_EXCHANGE: "
+                + response.hex()
+            )
+
+        self.is_secure = True
+
+        session_key = bytearray(16)
+        util._copy(session_key, handshake_keys[0x00:0x08])
+        util._copy(session_key, response[0x04:0x0C], destLocation=0x08)
+        self.secure_session.set_key(session_key)
+
+        # Send SEC_INITIALIZATION_COMMAND
+        cmd = self.secure_session.build_command(0x03)
+        util._copy(cmd, handshake_keys[0x08:0x10], destLocation=0x04)
+        response = await self.secure_session.execute(cmd, "SEC_INITIALIZATION_COMMAND")
+        if response[0] != 0x04:
+            raise AuthError(
+                "Authentication error: key or slot (key index) is incorrect: "
+                "unexpected response to SEC_INITIALIZATION_COMMAND: " + response.hex()
+            )
+        self.session.set_key(session_key)
+        self.secure_session.enable_cooldown()
+        self.session.enable_cooldown()
+
+    @raise_if_not_connected
+    async def lock_info(self) -> LockInfo:
+        """Probe the lock for information."""
+        _LOGGER.debug("%s: Probing the lock", self.name)
+        assert self.client is not None  # nosec
+        # Read model first since it drives battery and door sense behavior.
+        # Manufacturer name is not read because newer locks have a BLE
+        # controller bug that corrupts ACL packets when reading that
+        # characteristic, which kills the connection.
+        char_uuids = (
+            MODEL_NUMBER_CHARACTERISTIC,
+            SERIAL_NUMBER_CHARACTERISTIC,
+            FIRMWARE_REVISION_CHARACTERISTIC,
+        )
+        results: dict[str, str] = {}
+        # Retried once: an empty model reads as no door sense, and the
+        # consumer caches the result.
+        missing: set[str] = set()
+        for attempt in range(1, LOCK_INFO_ATTEMPTS + 1):
+            timed_out = False
+            try:
+                async with util.asyncio_timeout(LOCK_INFO_TIMEOUT):
+                    for char_uuid in char_uuids:
+                        if char_uuid in results or char_uuid in missing:
+                            continue
+                        char = self.client.services.get_characteristic(char_uuid)
+                        if not char:
+                            missing.add(char_uuid)
+                            _LOGGER.warning(
+                                "%s: Characteristic %s not found", self.name, char_uuid
+                            )
+                            continue
+                        try:
+                            results[char_uuid] = (
+                                (await self.client.read_gatt_char(char))
+                                .decode()
+                                .split("\0")[0]
+                            )
+                        # The read is radio input too: the BLE controller bug
+                        # noted above corrupts packets, so the bytes may not be
+                        # UTF-8. A bad read degrades to the fallback for that
+                        # characteristic, like a failed one.
+                        except (BleakError, UnicodeDecodeError) as err:
+                            _LOGGER.warning(
+                                "%s: Failed to read characteristic %s: %s",
+                                self.name,
+                                char_uuid,
+                                err,
+                            )
+            except TimeoutError:
+                timed_out = True
+            model_known = (
+                MODEL_NUMBER_CHARACTERISTIC in results
+                or MODEL_NUMBER_CHARACTERISTIC in missing
+            )
+            if model_known and not timed_out:
+                break
+            if attempt == LOCK_INFO_ATTEMPTS:
+                _LOGGER.warning(
+                    "%s: Lock info incomplete after %d attempts, using %d partial "
+                    "results",
+                    self.name,
+                    attempt,
+                    len(results),
+                )
+            else:
+                _LOGGER.debug(
+                    "%s: Lock info incomplete with %d partial results, retrying",
+                    self.name,
+                    len(results),
+                )
+        # Use the BLE address as fallback serial to keep devices unique
+        # in Home Assistant when the characteristic read fails.
+        serial_fallback = self.ble_device_callback().address
+        self._lock_info = LockInfo(
+            manufacturer="Yale/August",
+            model=results.get(MODEL_NUMBER_CHARACTERISTIC, ""),
+            serial=results.get(SERIAL_NUMBER_CHARACTERISTIC, serial_fallback),
+            firmware=results.get(FIRMWARE_REVISION_CHARACTERISTIC, "Unknown"),
+        )
+        return self._lock_info
+
+    async def _execute_operation(
+        self,
+        opcode: int,
+        operation_byte: int,
+        command_name: str,
+        write_success_callback: Callable[[], None] | None = None,
+        result_callback: Callable[[bool], None] | None = None,
+        retry_after_write: bool = True,
+    ) -> None:
+        """Run a mechanical operation.
+
+        Raises OperationFailedError on a reported failure. result_callback is
+        told whether the op-response reported success, as the frame is handled.
+        """
+        assert self.session is not None  # nosec
+        _LOGGER.debug("%s: Executing %s", self.name, command_name)
+
+        def _on_result(response: bytes) -> None:
+            if result_callback is not None:
+                result_callback(response[RESULT_BYTE] == OperationError.COMM_SUCCESS)
+
+        response = await self.session.execute_operation(
+            self.session.build_operation_command(opcode, operation_byte),
+            command_name,
+            ack_matcher=_ack_matcher(opcode, operation_byte),
+            response_matcher=_operation_response_matcher(opcode),
+            response_timeout=OPERATION_RESPONSE_TIMEOUT,
+            progress=OperationProgress(),
+            write_success_callback=write_success_callback,
+            result_callback=_on_result,
+            retry_after_write=retry_after_write,
+        )
+        result = response[RESULT_BYTE]
+        if result != OperationError.COMM_SUCCESS:
+            raise OperationFailedError(
+                command_name, VALUE_TO_OPERATION_ERROR.get(result, result)
+            )
+        _LOGGER.debug("%s: Finished %s", self.name, command_name)
+
+    @raise_if_not_connected
+    async def force_securemode(
+        self,
+        write_success_callback: Callable[[], None] | None = None,
+        result_callback: Callable[[bool], None] | None = None,
+    ) -> None:
+        """Force the lock into securemode; raises OperationFailedError on a failure."""
+        await self._execute_operation(
+            Commands.LOCK,
+            SECUREMODE_OPERATION_BYTE,
+            "force_securemode",
+            write_success_callback,
+            result_callback,
+        )
+
+    @raise_if_not_connected
+    async def force_lock(
+        self,
+        write_success_callback: Callable[[], None] | None = None,
+        result_callback: Callable[[bool], None] | None = None,
+    ) -> None:
+        """Force the lock to lock; raises OperationFailedError on a failure."""
+        await self._execute_operation(
+            Commands.LOCK, 0x00, "force_lock", write_success_callback, result_callback
+        )
+
+    @raise_if_not_connected
+    async def force_unlock(
+        self,
+        write_success_callback: Callable[[], None] | None = None,
+        result_callback: Callable[[bool], None] | None = None,
+    ) -> None:
+        """Force the lock to unlock; raises OperationFailedError on a failure."""
+        await self._execute_operation(
+            Commands.UNLOCK,
+            0x00,
+            "force_unlock",
+            write_success_callback,
+            result_callback,
+        )
+
+    @raise_if_not_connected
+    async def force_unlatch(
+        self,
+        write_success_callback: Callable[[], None] | None = None,
+        result_callback: Callable[[bool], None] | None = None,
+    ) -> None:
+        """Retract the latch (momentary open).
+
+        Returns on the latch pull, before the cycle ends. A failure after the
+        write raises OperationIncompleteError, as a repeat opens the door again;
+        a reported failure raises OperationFailedError.
+        """
+        await self._execute_operation(
+            Commands.UNLOCK,
+            UNLATCH_OPERATION_BYTE,
+            "force_unlatch",
+            write_success_callback,
+            result_callback,
+            retry_after_write=False,
+        )
+
+    @raise_if_not_connected
+    async def set_auto_lock(self, mode: AutoLockMode, duration: int) -> None:
+        """Change the auto lock setting (0x28).
+
+        The value is two little-endian uint16 timers laid consecutively at
+        [8:12]: the never-opened timer at [8:10] and the door-close timer at
+        [10:12]. Both zero = off; ``n`` in the never-opened timer alone =
+        instant with an ``n`` second delay; a timed relock sets both timers to
+        the same ``n`` seconds. There is no mode byte -- the mode is implied by
+        which timers are set, and the read side reports the never-opened timer
+        (see ``_parse_auto_lock_state``).
+        """
+        _LOGGER.debug(
+            "%s: Setting auto lock to mode=%d, dur=%d", self.name, mode, duration
+        )
+        assert self.session is not None  # nosec
+        if mode == AutoLockMode.OFF or duration == 0:
+            value = 0
+        elif not 1 <= duration <= 0xFFFE:
+            # Each timer is a uint16; cap conservatively below the field
+            # maximum.
+            raise ValueError(f"Auto lock duration out of range (1-65534): {duration}")
+        elif mode == AutoLockMode.TIMER:
+            value = duration | (duration << 16)
+        else:  # INSTANT
+            value = duration
+
+        cmd = self.session.build_operation_command(
+            Commands.WRITESETTING, SettingType.AUTOLOCK
+        )
+        util._copy(cmd, util._int_to_bytes(value, 4), destLocation=0x08)
+        await self.session.execute(
+            cmd,
+            "set_auto_lock",
+            _settings_response_matcher(
+                Commands.WRITESETTING.value, SettingType.AUTOLOCK.value
+            ),
+        )
+        _LOGGER.debug("%s: Finished setting auto lock", self.name)
+
+    async def _send_keycode(
+        self, cmd: bytearray, command_name: str, slot: int | None = None
+    ) -> bytes:
+        """Send a keycode command and raise KeycodeError on a failed result."""
+        assert self.session is not None  # nosec
+        response = await self.session.execute(
+            cmd, command_name, _keycode_response_matcher(cmd[0x01], slot)
+        )
+        if (result := response[RESULT_BYTE]) != OperationError.COMM_SUCCESS:
+            raise KeycodeError(
+                command_name, VALUE_TO_OPERATION_ERROR.get(result, result)
+            )
+        return response
+
+    def _keycode_slot_command(self, opcode: int, pin: bytes, slot: int) -> bytearray:
+        """Build the CLEAR or COMMIT frame: PIN, slot and credential type."""
+        assert self.session is not None  # nosec
+        cmd = self.session.build_command(opcode)
+        util._copy(cmd, pin, destLocation=0x04)
+        cmd[0x0B] = slot & 0xFF
+        cmd[0x0C] = KEYCODE_CREDENTIAL_PIN
+        cmd[0x0D] = slot >> 8
+        return cmd
+
+    @raise_if_not_connected
+    async def get_keycode(self, slot: int) -> str | None:
+        """Read the PIN in a keypad slot; None if the slot is empty."""
+        validate_keycode_slot(slot)
+        assert self.session is not None  # nosec
+        cmd = self.session.build_command(Commands.KEYCODE_GET)
+        cmd[0x04:0x06] = util._int_to_bytes(slot, 2)
+        response = await self._send_keycode(cmd, "get_keycode", slot)
+        return util.decode_keycode_pin(response[0x06:0x0D])
+
+    @raise_if_not_connected
+    async def clear_keycode(self, slot: int) -> None:
+        """Clear a keypad slot without needing to know its PIN."""
+        validate_keycode_slot(slot)
+        blank = b"\xff" * util.KEYCODE_PIN_BYTES
+        cmd = self._keycode_slot_command(Commands.KEYCODE_CLEAR, blank, slot)
+        await self._send_keycode(cmd, "clear_keycode")
+
+    @raise_if_not_connected
+    async def set_keycode(self, slot: int, pin: str) -> None:
+        """Program a PIN into a keypad slot with an always-valid schedule.
+
+        The slot is cleared first, so a KeycodeError from a later step
+        leaves the slot empty; the error names the step that failed.
+        """
+        validate_keycode_slot(slot)
+        encoded = util.encode_keycode_pin(pin)
+        assert self.session is not None  # nosec
+        await self.clear_keycode(slot)
+
+        cmd = self.session.build_command(Commands.KEYCODE_SET)
+        util._copy(cmd, encoded, destLocation=0x04)
+        cmd[0x0C] = KEYCODE_CREDENTIAL_PIN
+        await self._send_keycode(cmd, "set_keycode")
+
+        cmd = self.session.build_command(Commands.KEYCODE_ACCESS)
+        cmd[0x0C] = KEYCODE_ACCESS_ALWAYS
+        cmd[0x0D] = KEYCODE_CREDENTIAL_PIN
+        await self._send_keycode(cmd, "set_keycode_access")
+
+        cmd = self._keycode_slot_command(Commands.KEYCODE_COMMIT, encoded, slot)
+        await self._send_keycode(cmd, "commit_keycode")
+
+    async def securemode(self) -> None:
+        """Set securemode unless already set; raises OperationFailedError on failure."""
+        if (await self.lock_status()) != LockStatus.SECUREMODE:
+            await self.force_securemode()
+
+    async def lock(self) -> None:
+        """Lock unless already locked; raises OperationFailedError on a failure."""
+        if (await self.lock_status()) != LockStatus.LOCKED:
+            await self.force_lock()
+
+    async def unlock(self) -> None:
+        """Unlock unless already unlocked; raises OperationFailedError on a failure."""
+        if (await self.lock_status()) != LockStatus.UNLOCKED:
+            await self.force_unlock()
+
+    async def unlatch(self) -> None:
+        """Unlatch; always runs, and raises OperationFailedError on a failure."""
+        await self.force_unlatch()
+
+    async def _execute_command(
+        self,
+        opcode: int,
+        cmd_byte: int,
+        command_name: str,
+        response_matcher: Callable[[bytes], bool] | None = None,
+    ) -> bytes:
+        # The matcher is passed in rather than built here from opcode and
+        # cmd_byte, because auto_lock_status uses this method too and has to
+        # stay untyped: it completes on its acknowledgment so that a lock with
+        # no auto lock support does not hold the wait open for the full
+        # response timeout. Building a matcher here would type that read as
+        # well.
+        assert self.session is not None  # nosec
+        command = self.session.build_operation_command(opcode, cmd_byte)
+        _LOGGER.debug("%s: send: [%s] [%s]", self.name, command.hex(), hex(cmd_byte))
+        response = await self.session.execute(command, command_name, response_matcher)
+        _LOGGER.debug(
+            "%s: response: [%s] [%s]", self.name, response.hex(), hex(cmd_byte)
+        )
+        return response
+
+    def _parse_lock_and_door_state(
+        self, response: bytes
+    ) -> tuple[LockStatus, DoorStatus]:
+        """Parse the lock and door state from the response."""
+        return self._parse_lock_status(response[0x08]), self._parse_door_status(
+            response[0x09]
+        )
+
+    def _parse_lock_status(self, lock_status: int) -> LockStatus:
+        """Parse the lock state from the response."""
+        lock_status_enum = VALUE_TO_LOCK_STATUS.get(lock_status, LockStatus.UNKNOWN)
+        if lock_status_enum == LockStatus.UNKNOWN:
+            _LOGGER.info(
+                "%s: Unrecognized lock_status_str code: %s", self.name, hex(lock_status)
+            )
+        return lock_status_enum
+
+    def _parse_door_status(self, door_status: int) -> DoorStatus:
+        """Parse the door state from the response."""
+        door_status_enum = VALUE_TO_DOOR_STATUS.get(door_status, DoorStatus.UNKNOWN)
+        if door_status_enum == DoorStatus.UNKNOWN:
+            _LOGGER.info(
+                "%s: Unrecognized door_status_str code: %s", self.name, hex(door_status)
+            )
+        return door_status_enum
+
+    def _parse_auto_lock_state(self, response: bytes) -> AutoLockState:
+        """Parse the auto lock state from a READSETTING (setting 0x28) response.
+
+        The auto-lock time is two little-endian uint16 timers laid
+        consecutively at ``response[8:12]``; there is no mode byte. The
+        never-opened timer is at [8:10] and the door-close timer at [10:12]. A
+        Timed relock sets both timers to the same seconds, so a non-zero
+        door-close timer signals Timed. A value with only the never-opened
+        timer set is Instant; both zero is off. The mode is derived from which
+        timers are set, never read from a wire byte.
+
+        The Timed decode reports the never-opened timer: it is the field the
+        app displays, and releases before the two-timer encoding stored the
+        user's seconds there, so those values read back as set. A zero
+        never-opened timer falls back to the door-close timer. A write derived
+        from this state sets both timers to the same value.
+        """
+        value = util._bytes_to_int(response[0x08:0x0C])
+        if value == 0:
+            return AutoLockState(AutoLockMode.OFF, 0)
+        never_opened = value & 0xFFFF
+        door_close = (value >> 16) & 0xFFFF
+        if door_close:
+            return AutoLockState(AutoLockMode.TIMER, never_opened or door_close)
+        return AutoLockState(AutoLockMode.INSTANT, never_opened)
+
+    @raise_if_not_connected
+    async def lock_status(self) -> LockStatus:
+        # We used to use 0x2F here but it seems to be broken on some locks
+        response = await self._poll_status(StatusType.LOCK_ONLY, "lock_status")
+        # The answering frame was already decoded and logged on the notify
+        # path, so the bare lookup here keeps the unrecognized-code
+        # diagnostic to one line per frame.
+        return VALUE_TO_LOCK_STATUS.get(response[0x08], LockStatus.UNKNOWN)
+
+    @raise_if_not_connected
+    async def door_status(self) -> DoorStatus:
+        # We used to use 0x2F here but it seems to be broken on some locks
+        response = await self._poll_status(StatusType.DOOR_ONLY, "door_status")
+        # The answering frame was already decoded and logged on the notify
+        # path, so the bare lookup here keeps the unrecognized-code
+        # diagnostic to one line per frame.
+        return VALUE_TO_DOOR_STATUS.get(response[0x08], DoorStatus.UNKNOWN)
+
+    def _parse_battery_state(self, response: bytes) -> BatteryState:
+        """Parse the battery state from the response."""
+        voltage = util._bytes_to_int(response[0x08:0x0A]) / 1000
+        # The voltage is divided by 4 in the lock
+        # since it uses 4 AA batteries. For the Li-ion
+        # battery, this is likely wrong, but since we don't
+        # currently have a way to detect the battery type,
+        # this is the best we can do for now.
+        percentage = convert_voltage_to_percentage(voltage / 4)
+        return BatteryState(voltage, percentage)
+
+    @raise_if_not_connected
+    async def probe_status(self, status_type: int, timeout: float) -> str | None:
+        """Diagnostic: the raw GetStatus reply for a status type, None if unanswered."""
+        assert self.session is not None  # nosec
+        command = self.session.build_operation_command(Commands.GETSTATUS, status_type)
+        try:
+            async with util.asyncio_timeout(timeout):
+                response = await self.session.execute(
+                    command,
+                    f"probe_status_{status_type:#04x}",
+                    _poll_response_matcher(Commands.GETSTATUS.value, status_type),
+                )
+        except TimeoutError:
+            return None
+        return response.hex()
+
+    @raise_if_not_connected
+    async def probe_gatt(self, timeout: float) -> list[dict[str, Any]]:
+        """Diagnostic: every GATT characteristic, with the value of readable ones."""
+        assert self.client is not None  # nosec
+        table: list[dict[str, Any]] = []
+        for service in self.client.services:
+            for char in service.characteristics:
+                entry: dict[str, Any] = {
+                    "service": service.uuid,
+                    "characteristic": char.uuid,
+                    "properties": list(char.properties),
+                }
+                if "read" in char.properties:
+                    try:
+                        async with util.asyncio_timeout(timeout):
+                            entry["value"] = (
+                                await self.client.read_gatt_char(char)
+                            ).hex()
+                    except (TimeoutError, BleakError) as err:
+                        entry["error"] = str(err) or type(err).__name__
+                table.append(entry)
+        return table
+
+    async def _poll_status(self, status_type: StatusType, name: str) -> bytes:
+        """Send a GetStatus for status_type and return the reply of that subtype."""
+        _LOGGER.debug("%s: Executing %s", self.name, name)
+        response = await self._execute_command(
+            Commands.GETSTATUS,
+            status_type,
+            name,
+            _poll_response_matcher(Commands.GETSTATUS.value, status_type.value),
+        )
+        _LOGGER.debug("%s: Finished executing %s", self.name, name)
+        return response
+
+    @raise_if_not_connected
+    async def unread_event_count(self) -> int:
+        """Read the activity log's unread count; the read removes no record.
+
+        A negative count, signed at bytes 8 to 11, is not a depth and raises.
+        """
+        response = await self._poll_status(
+            StatusType.LOCK_EVENTS_UNREAD, "unread_event_count"
+        )
+        count = util._bytes_to_int(response[0x08:0x0C], signed=True)
+        if count < 0:
+            raise ResponseError(f"Unread count {count} is not a depth")
+        return count
+
+    @raise_if_not_connected
+    async def battery(self) -> BatteryState:
+        response = await self._poll_status(StatusType.BATTERY, "battery")
+        return self._parse_battery_state(response)
+
+    @raise_if_not_connected
+    async def auto_lock_status(self) -> None:
+        """Request the auto-lock setting.
+
+        The wait completes on the READSETTING acknowledgment, whose value field
+        is zero, so it carries no setting; there is nothing to return. The
+        stored setting arrives moments later as a 0xBB settings response on the
+        notify path, which the push layer decodes and applies. Waiting for that
+        settings response instead would stall the poll for the full write
+        timeout on a lock that never answers READSETTING (no auto-lock support).
+        """
+        _LOGGER.debug("%s: Executing auto_lock_status", self.name)
+        await self._execute_command(
+            Commands.READSETTING,
+            SettingType.AUTOLOCK,
+            "auto_lock_status",
+        )
+        _LOGGER.debug("%s: Finished executing auto_lock_status", self.name)
+
+    @raise_if_not_connected
+    async def get_log(self) -> bytes:
+        """Pop the oldest record from the lock's activity log."""
+        assert self.session is not None  # nosec
+        return await self.session.execute(
+            self.session.build_command(Commands.GETLOG.value),
+            "get_log",
+            _GETLOG_MATCHER,
+        )
+
+    async def drain_lock_activity(self) -> AsyncGenerator[bytes]:
+        """Yield each GetLog reply unchanged, ending after the GetLogError record.
+
+        The next GetLog is sent when the caller asks for the next reply. Raises
+        ActivityLogOverrunError past the read cap.
+        """
+        if not self.is_connected:
+            raise DisconnectedError("Lock is not connected")
+        _LOGGER.debug("%s: Executing drain_lock_activity", self.name)
+        for _ in range(MAX_ACTIVITY_RECORDS):
+            response = await self.get_log()
+            yield response
+            if response[0x04] == LOG_TYPE_GET_LOG_ERROR:
+                _LOGGER.debug("%s: Finished drain_lock_activity", self.name)
+                return
+        raise ActivityLogOverrunError(
+            f"{self.name}: Activity log did not end within {MAX_ACTIVITY_RECORDS} reads"
+        )
+
+    async def disconnect(self) -> None:
+        """Disconnect from the lock."""
+        _LOGGER.debug("%s: Disconnecting from the lock", self.name)
+        if not self.client or not self.client.is_connected:
+            return
+
+        try:
+            await self._shutdown_connection()
+        except BleakError:
+            _LOGGER.debug(
+                "%s: Failed to shutdown connection to lock", self.name, exc_info=True
+            )
+        finally:
+            try:
+                await self.client.disconnect()
+            except BleakError:
+                _LOGGER.debug(
+                    "%s: Failed to disconnect from lock", self.name, exc_info=True
+                )
+
+    async def _shutdown_connection(self) -> None:
+        """Shutdown the connection."""
+        _LOGGER.debug("%s: Shutting down the connection", self.name)
+        if self.session:
+            await self.session.stop_notify()
+        if not self.is_secure or not self.secure_session or self._disconnected:
+            return
+        cmd = self.secure_session.build_command(0x05)
+        cmd[0x11] = 0x00
+        response = None
+        try:
+            response = await self.secure_session.execute(cmd, "shutdown")
+            await self.secure_session.stop_notify()
+        except (AuthError, DisconnectedError):
+            # Lock already disconnected us
+            return
+        except (TimeoutError, BleakError, EOFError) as err:
+            if not util.is_disconnected_error(err):
+                _LOGGER.debug(
+                    "%s: Failed to cleanly disconnect from lock: %s", self.name, err
+                )
+            return
+        except YaleXSBLEError as err:
+            _LOGGER.debug(
+                "%s: Failed to cleanly disconnect from lock: %s", self.name, err
+            )
+            return
+        if response and response[0] != 0x8B:
+            _LOGGER.debug(
+                "%s: Unexpected response to DISCONNECT: %s", self.name, response.hex()
+            )
+
+    @property
+    def is_connected(self) -> bool:
+        """Return True if the lock is connected."""
+        return bool(
+            self.client
+            and self.client.is_connected
+            and self.session
+            and self.secure_session
+            and not self._disconnected
+        )

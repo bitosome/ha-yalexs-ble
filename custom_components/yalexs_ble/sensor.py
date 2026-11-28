@@ -4,7 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import override
 
-from yalexs_ble import ConnectionInfo, LockInfo, LockState
+from .yalexs_ble import ConnectionInfo, LockInfo, LockState
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,

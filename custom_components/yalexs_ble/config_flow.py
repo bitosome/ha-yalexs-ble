@@ -6,14 +6,14 @@ from typing import Any, Self, override
 
 from bleak_retry_connector import BleakError, BLEDevice
 import probatio
-from yalexs_ble import (
+from .yalexs_ble import (
     AuthError,
     DisconnectedError,
     PushLock,
     ValidatedLockConfig,
     local_name_is_unique,
 )
-from yalexs_ble.const import YALE_MFR_ID
+from .yalexs_ble.const import YALE_MFR_ID
 
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,

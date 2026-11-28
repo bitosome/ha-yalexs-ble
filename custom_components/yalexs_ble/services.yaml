@@ -1,0 +1,26 @@
+probe:
+  fields:
+    address:
+      required: true
+      example: "AA:BB:CC:DD:EE:FF"
+      selector:
+        text:
+    status_types:
+      required: false
+      example: "[2, 3, 15]"
+      selector:
+        object:
+    gatt:
+      required: false
+      default: false
+      selector:
+        boolean:
+    timeout:
+      required: false
+      default: 3
+      selector:
+        number:
+          min: 0.5
+          max: 4.5
+          step: 0.5
+          unit_of_measurement: s

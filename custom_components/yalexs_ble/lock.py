@@ -3,7 +3,7 @@
 from collections.abc import Awaitable
 from typing import Any, override
 
-from yalexs_ble import (
+from .yalexs_ble import (
     ConnectionInfo,
     LockInfo,
     LockState,

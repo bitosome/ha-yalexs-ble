@@ -1,6 +1,6 @@
 """The Yale Access Bluetooth integration."""
 
-from yalexs_ble import (
+from .yalexs_ble import (
     AuthError,
     ConnectionInfo,
     LockInfo,
@@ -11,12 +11,33 @@ from yalexs_ble import (
     local_name_is_unique,
 )
 
+from bleak import BleakError
+import probatio
+
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth import BluetoothReachabilityIntent
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import CALLBACK_TYPE, CoreState, Event, HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import (
+    CALLBACK_TYPE,
+    CoreState,
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.service import async_register_admin_service
+from homeassistant.helpers.typing import ConfigType
 
 from .config_cache import async_get_validated_config
 from .const import (
@@ -38,6 +59,60 @@ PLATFORMS: list[Platform] = [
     Platform.LOCK,
     Platform.SENSOR,
 ]
+
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+SERVICE_PROBE = "probe"
+ATTR_STATUS_TYPES = "status_types"
+ATTR_GATT = "gatt"
+ATTR_TIMEOUT = "timeout"
+PROBE_SCHEMA = probatio.Schema(
+    {
+        probatio.Required(CONF_ADDRESS): str,
+        probatio.Optional(ATTR_STATUS_TYPES, default=list): [
+            probatio.All(int, probatio.Range(min=0, max=255))
+        ],
+        probatio.Optional(ATTR_GATT, default=False): bool,
+        probatio.Optional(ATTR_TIMEOUT, default=3.0): probatio.All(
+            probatio.Coerce(float), probatio.Range(min=0.5, max=4.5)
+        ),
+    }
+)
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """Register the diagnostic probe service."""
+
+    async def _async_probe(call: ServiceCall) -> ServiceResponse:
+        """Return raw GetStatus replies and the GATT table of one lock; reads only."""
+        address = call.data[CONF_ADDRESS].upper()
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            if (
+                entry.state is ConfigEntryState.LOADED
+                and entry.runtime_data.lock.address.upper() == address
+            ):
+                break
+        else:
+            raise ServiceValidationError(f"No loaded lock with address {address}")
+        try:
+            return await entry.runtime_data.lock.probe(
+                call.data[ATTR_STATUS_TYPES],
+                gatt=call.data[ATTR_GATT],
+                timeout=call.data[ATTR_TIMEOUT],
+            )
+        except (YaleXSBLEError, TimeoutError, BleakError) as err:
+            raise HomeAssistantError(f"Probe failed: {err!r}") from err
+
+    async_register_admin_service(
+        hass,
+        DOMAIN,
+        SERVICE_PROBE,
+        _async_probe,
+        schema=PROBE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: YALEXSBLEConfigEntry) -> None:

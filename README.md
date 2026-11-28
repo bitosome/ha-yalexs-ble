@@ -42,7 +42,7 @@ and returned values that are not the pack voltage (14182 and 624 with both packs
 `tests/test_lock.py` covers the status mapping and the error handling. Run it next to core's
 `tests/components/yalexs_ble` (tag 2026.11.2), in a venv with `pytest-homeassistant==2026.11.2`, with this
 `custom_components/yalexs_ble` copied over `homeassistant/components/yalexs_ble` and the fork installed. Result on
-2026-11-28: 53 passed (core's 28 and these 25). Against the stock `lock.py`, 12 of the 25 fail.
+2026-11-28: 54 passed (core's 28 and these 26). Against the stock `lock.py`, 12 of the 25 fail.
 
 ## License
 

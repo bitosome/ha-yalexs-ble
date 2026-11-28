@@ -2,7 +2,7 @@
 
 from typing import override
 
-from yalexs_ble import ConnectionInfo, DoorStatus, LockInfo, LockState
+from .yalexs_ble import ConnectionInfo, DoorStatus, LockInfo, LockState
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,

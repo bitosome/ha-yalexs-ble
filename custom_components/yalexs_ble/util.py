@@ -2,7 +2,7 @@
 
 import platform
 
-from yalexs_ble import local_name_is_unique
+from .yalexs_ble import local_name_is_unique
 
 from homeassistant.components.bluetooth import (
     BluetoothServiceInfoBleak,

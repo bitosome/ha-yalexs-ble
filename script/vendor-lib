@@ -1,0 +1,13 @@
+#!/bin/sh
+# Copy the yalexs-ble fork into the integration: script/vendor-lib <path to the yalexs-ble checkout>
+# The library is bundled so Home Assistant never installs or imports it from
+# site-packages, where core's own yalexs-ble==4.1.2 (yale, august) lives.
+set -eu
+src="$1/src/yalexs_ble"
+dst="$(dirname "$0")/../custom_components/yalexs_ble/yalexs_ble"
+[ -z "$(git -C "$1" status --porcelain -- src)" ] || { echo "library checkout has uncommitted changes in src/" >&2; exit 1; }
+mkdir -p "$dst"
+find "$dst" -maxdepth 1 -type f -name '*.py' -delete
+cp "$src"/*.py "$src/py.typed" "$dst/"
+printf 'bitosome/yalexs-ble %s\n' "$(git -C "$1" rev-parse HEAD)" > "$dst/VENDORED"
+cat "$dst/VENDORED"

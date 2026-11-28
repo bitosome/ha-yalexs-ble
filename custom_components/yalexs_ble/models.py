@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 
-from yalexs_ble import PushLock
+from .yalexs_ble import PushLock
 
 
 @dataclass

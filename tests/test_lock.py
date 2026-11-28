@@ -3,7 +3,7 @@
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from yalexs_ble import (
+from homeassistant.components.yalexs_ble.yalexs_ble import (
     ConnectionInfo,
     DoorStatus,
     LockInfo,
@@ -133,3 +133,31 @@ async def test_successful_operations_reach_the_lock() -> None:
     await entity.async_unlock()
     data.lock.lock.assert_awaited_once()
     data.lock.unlock.assert_awaited_once()
+
+
+async def test_probe_service_returns_the_locks_raw_replies(hass) -> None:
+    """The probe service finds the lock by address and returns its probe result."""
+    from homeassistant.components.yalexs_ble import async_setup
+    from homeassistant.components.yalexs_ble.const import DOMAIN
+    from homeassistant.config_entries import ConfigEntryState
+
+    from pytest_homeassistant.common import MockConfigEntry
+
+    assert await async_setup(hass, {})
+    entry = MockConfigEntry(domain=DOMAIN, unique_id="AA:BB:CC:DD:EE:FF")
+    entry.add_to_hass(hass)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    data = _data()
+    data.lock.probe = AsyncMock(return_value={"status": {"0x03": "bb02"}})
+    entry.runtime_data = data
+
+    result = await hass.services.async_call(
+        DOMAIN,
+        "probe",
+        {"address": "aa:bb:cc:dd:ee:ff", "status_types": [3]},
+        blocking=True,
+        return_response=True,
+    )
+
+    assert result == {"status": {"0x03": "bb02"}}
+    data.lock.probe.assert_awaited_once_with([3], gatt=False, timeout=3.0)
