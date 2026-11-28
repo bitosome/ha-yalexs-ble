@@ -17,7 +17,7 @@ yalexs-ble 10.0.0 fixes the first two. The fork adds a door read right after the
 
 ## Changes against core 2026.11.2
 
-- `manifest.json`: requires the fork at commit `d5ca4c1943f3e2bc5fc1cc7a6a88e6390773a22b` and adds `version` for HACS.
+- `manifest.json`: requires the fork at commit `3d361c96ef99e0e1f420c307d8e8930d4aa3b244` and adds `version` for HACS.
 - `lock.py`:
   - The statuses 10.0.0 can report no longer fall through to *unlocked*. `INTERNAL_FORCED_LOCKED` is locked, `UNLATCHING`
     is unlocking, and `INTEGRATED_OTHER_SYSTEM`, `MASTER_CODE_NOT_SET`, `DEFAULT_MASTER_CODE_SET`, `LOCK_NOT_HANDED` and
@@ -27,6 +27,12 @@ yalexs-ble 10.0.0 fixes the first two. The fork adds a door read right after the
 - `strings.json`/`translations/en.json`: the two error messages.
 
 The first commit is the unchanged core copy, so `git diff ef1994e` shows everything above.
+
+The fork's package version is `4.1.2+yalexsble10.0.0.bitosome.1` (its `__version__` says `10.0.0+bitosome.1`). Core's
+`yale` and `august` integrations pin `yalexs-ble==4.1.2`, and a 4.1.2 local version satisfies that pin. With any other
+version installed, core reinstalls 4.1.2 when one of them is set up and imports it before this integration loads, so
+the locks fail with `cannot import name 'OperationFailedError'`. `yale` only imports the `YaleXSBLEDiscovery` type, which
+10.0.0 still has.
 
 Home Assistant cannot check the version of a URL requirement, so it asks the package manager on every start. The
 package manager sees the installed commit and does nothing.
